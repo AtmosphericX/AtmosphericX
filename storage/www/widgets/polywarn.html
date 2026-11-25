@@ -109,7 +109,7 @@
                             const getEventName = event?.properties?.event;
                             if (!getTracker) { return false }
                             if (cache.hashes.includes(getHash)) { return false }
-                            if (!getTracker.metadata.inside && !cache.running) {
+                            if (getTracker.metadata.inside && !cache.running) {
                                 cache.running = true;
                                 cache.hashes.push(getHash);
                                 const getTheme = utils.getEventColor(getEventName)
