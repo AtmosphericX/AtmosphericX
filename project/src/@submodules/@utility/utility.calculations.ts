@@ -18,6 +18,123 @@
 import * as loader from '../..';
 import * as types from '../../@dictionaries/types';
 
+type Vector3 = [number, number, number];
+type Ring = number[][];
+type PolygonCoordinates = Ring[];
+
+const ANGLE_EPSILON = 1e-10;
+
+function isPosition(value: unknown): value is number[] {
+    return Array.isArray(value)
+        && value.length >= 2
+        && Number.isFinite(value[0])
+        && Number.isFinite(value[1])
+        && value[1] >= -90
+        && value[1] <= 90;
+}
+
+function isRing(value: unknown): value is Ring {
+    return Array.isArray(value) && value.length >= 3 && value.every(isPosition);
+}
+
+function isPolygonCoordinates(value: unknown): value is PolygonCoordinates {
+    return Array.isArray(value) && value.length > 0 && value.every(isRing);
+}
+
+function toVector(point: types.LonLat): Vector3 {
+    const longitude = point.lon * Math.PI / 180;
+    const latitude = point.lat * Math.PI / 180;
+    const cosLatitude = Math.cos(latitude);
+    return [
+        cosLatitude * Math.cos(longitude),
+        cosLatitude * Math.sin(longitude),
+        Math.sin(latitude)
+    ];
+}
+
+function dot(a: Vector3, b: Vector3): number {
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
+function cross(a: Vector3, b: Vector3): Vector3 {
+    return [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0]
+    ];
+}
+
+function magnitude(vector: Vector3): number {
+    return Math.sqrt(dot(vector, vector));
+}
+
+function scale(vector: Vector3, factor: number): Vector3 {
+    return [vector[0] * factor, vector[1] * factor, vector[2] * factor];
+}
+
+function subtract(a: Vector3, b: Vector3): Vector3 {
+    return [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+}
+
+function angularDistance(a: Vector3, b: Vector3): number {
+    return Math.atan2(magnitude(cross(a, b)), Math.max(-1, Math.min(1, dot(a, b))));
+}
+
+function fromVector(vector: Vector3): types.LonLat {
+    const longitude = Math.atan2(vector[1], vector[0]) * 180 / Math.PI;
+    const latitude = Math.atan2(vector[2], Math.hypot(vector[0], vector[1])) * 180 / Math.PI;
+    return { lon: longitude, lat: latitude };
+}
+
+function closestPointOnSegment(point: Vector3, start: Vector3, end: Vector3): { point: Vector3; distance: number } {
+    const arcLength = angularDistance(start, end);
+    const candidates: Vector3[] = [start, end];
+    const normal = cross(start, end);
+    const normalLength = magnitude(normal);
+
+    if (normalLength > ANGLE_EPSILON) {
+        const unitNormal = scale(normal, 1 / normalLength);
+        const projected = subtract(point, scale(unitNormal, dot(point, unitNormal)));
+        const projectedLength = magnitude(projected);
+        if (projectedLength > ANGLE_EPSILON) {
+            const candidate = scale(projected, 1 / projectedLength);
+            for (const possible of [candidate, scale(candidate, -1)]) {
+                if (angularDistance(start, possible) + angularDistance(possible, end) <= arcLength + ANGLE_EPSILON) {
+                    candidates.push(possible);
+                }
+            }
+        }
+    }
+
+    let closest = candidates[0];
+    let distance = angularDistance(point, closest);
+    for (const candidate of candidates.slice(1)) {
+        const candidateDistance = angularDistance(point, candidate);
+        if (candidateDistance < distance) {
+            closest = candidate;
+            distance = candidateDistance;
+        }
+    }
+    return { point: closest, distance };
+}
+
+function ringRelation(point: Vector3, ring: Ring): { inside: boolean; boundary: boolean } {
+    let winding = 0;
+    for (let i = 0; i < ring.length; i++) {
+        const start = toVector({ lon: ring[i][0], lat: ring[i][1] });
+        const endPosition = ring[(i + 1) % ring.length];
+        const end = toVector({ lon: endPosition[0], lat: endPosition[1] });
+        if (closestPointOnSegment(point, start, end).distance <= ANGLE_EPSILON) {
+            return { inside: true, boundary: true };
+        }
+        winding += Math.atan2(
+            dot(point, cross(start, end)),
+            dot(start, end) - dot(point, start) * dot(point, end)
+        );
+    }
+    return { inside: Math.abs(winding) > Math.PI, boundary: false };
+}
+
 export class Calculations {
     name_space: string = `Utility.Calculations`;
     ansi_colors = loader.modules.utilities.ansi_colors;
@@ -34,7 +151,8 @@ export class Calculations {
      * @error_handling
      * @function pointInRing
      * @description
-     *      Determines if a point is inside a given polygon ring using the ray-casting algorithm.
+     *      Determines whether a point is inside or on the boundary of a polygon ring.
+     *      Uses spherical winding so rings crossing the antimeridian are handled correctly.
      * 
      * @param {XYCoordinate} point - The point to check.
      * @param {number[][]} ring - The polygon ring represented as an array of [longitude, latitude] pairs.
@@ -42,16 +160,9 @@ export class Calculations {
      */
     public pointInRing(point: types.LonLat, ring: number[][]): boolean {
         try {
-            let inside = false;
-            for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
-                const xi = ring[i][0], yi = ring[i][1];
-                const xj = ring[j][0], yj = ring[j][1];
-                const intersect =
-                    ((yi > point.lat) !== (yj > point.lat)) &&
-                    (point.lon < (xj - xi) * (point.lat - yi) / (yj - yi) + xi);
-                if (intersect) inside = !inside;
-            }
-            return inside;
+            if (!point || !Number.isFinite(point.lon) || !Number.isFinite(point.lat)
+                || point.lat < -90 || point.lat > 90 || !isRing(ring)) return false;
+            return ringRelation(toVector(point), ring).inside;
         } catch (err) {
             loader.modules.utilities.exception(err, this.name_space + `.pointInRing`);
             return false;
@@ -75,61 +186,63 @@ export class Calculations {
     public getPolygonClosestPoint(polygon: types.GeoJSONPolygonLike,point: types.LonLat): { inside: boolean; point: types.LonLat | null; unit: string; distance: number | null } | null {
         try {
             const unit = loader.modules.utilities.cfg().filters.location_settings.unit ?? "miles";
-            if (!polygon || !Array.isArray(polygon.coordinates) || !polygon.coordinates.length) {
+            if (!polygon || (polygon.type && polygon.type !== 'Polygon' && polygon.type !== 'MultiPolygon')
+                || !point || !Number.isFinite(point.lon) || !Number.isFinite(point.lat)
+                || point.lat < -90 || point.lat > 90 || !Array.isArray(polygon.coordinates) || !polygon.coordinates.length) {
                 return { inside: false, point: null, unit, distance: null };
             }
-            let coords: any[] = [];
-            if (Array.isArray(polygon.coordinates[0]) &&Array.isArray(polygon.coordinates[0][0]) &&Array.isArray(polygon.coordinates[0][0][0])) {
-                coords = polygon.coordinates;
-            } else if ( Array.isArray(polygon.coordinates[0]) && Array.isArray(polygon.coordinates[0][0]) ) {
-                coords = [polygon.coordinates];
+            const coordinates: unknown = polygon.coordinates;
+            let normalizedPolygons: PolygonCoordinates[];
+            if (isPolygonCoordinates(coordinates)) {
+                normalizedPolygons = [coordinates];
+            } else if (Array.isArray(coordinates)
+                && coordinates.length > 0
+                && coordinates.every(isPolygonCoordinates)) {
+                normalizedPolygons = coordinates;
             } else {
+                normalizedPolygons = [];
+            }
+            if (!normalizedPolygons.length) {
                 return { inside: false, point: null, unit, distance: null };
             }
+
+            const pointVector = toVector(point);
             let minDistance = Infinity;
             let closestPoint: types.LonLat | null = null;
-            let inside = false;
-            for (const poly of coords) {
+            const earthRadius = unit === 'miles' ? 3958.8 : 6371;
+
+            for (const poly of normalizedPolygons) {
                 const outer = poly[0];
-                const holes = poly.slice(1);
-                if (this.pointInRing(point, outer)) {
+                const outerRelation = ringRelation(pointVector, outer);
+                if (outerRelation.inside) {
                     let inHole = false;
-                    for (const hole of holes) {
-                        if (this.pointInRing(point, hole)) {
-                            inHole = true;
-                            break;
-                        }
+                    let onHoleBoundary = false;
+                    for (const hole of poly.slice(1)) {
+                        const relation = ringRelation(pointVector, hole);
+                        if (relation.boundary) onHoleBoundary = true;
+                        else if (relation.inside) inHole = true;
                     }
-                    if (!inHole) {
-                        return { inside: true, point, unit, distance: 0 };
-                    }
+                    if (!inHole || onHoleBoundary) return { inside: true, point, unit, distance: 0 };
                 }
+
                 for (const ring of poly) {
-                    for (let i = 0; i < ring.length - 1; i++) {
-                        const start = { lon: ring[i][0], lat: ring[i][1] };
-                        const end = { lon: ring[i + 1][0], lat: ring[i + 1][1] };
-                        const A = point.lon - start.lon;
-                        const B = point.lat - start.lat;
-                        const C = end.lon - start.lon;
-                        const D = end.lat - start.lat;
-                        const lenSq = C * C + D * D;
-                        const t = lenSq === 0 ? 0 : Math.max(0, Math.min(1, (A * C + B * D) / lenSq));
-                        const candidate = {
-                            lon: start.lon + t * C,
-                            lat: start.lat + t * D,
-                        };
-                        const dist = this.distanceBetweenPoints(point, candidate, unit);
-                        if (dist !== null && dist < minDistance) {
-                            minDistance = Number(dist.toFixed(2));
-                            closestPoint = candidate;
+                    for (let i = 0; i < ring.length; i++) {
+                        const start = toVector({ lon: ring[i][0], lat: ring[i][1] });
+                        const endPosition = ring[(i + 1) % ring.length];
+                        const end = toVector({ lon: endPosition[0], lat: endPosition[1] });
+                        const candidate = closestPointOnSegment(pointVector, start, end);
+                        const distance = candidate.distance * earthRadius;
+                        if (distance < minDistance) {
+                            minDistance = distance;
+                            closestPoint = fromVector(candidate.point);
                         }
                     }
                 }
             }
-            if (!isFinite(minDistance) || closestPoint == null) {
+            if (!Number.isFinite(minDistance) || closestPoint == null) {
                 return { inside: false, point: null, unit, distance: null };
             }
-            return { inside, point: closestPoint, unit, distance: minDistance };
+            return { inside: false, point: closestPoint, unit, distance: minDistance };
         } catch (err) {
             loader.modules.utilities.exception(err, this.name_space + `.getPolygonClosestPoint`);
             return null;
