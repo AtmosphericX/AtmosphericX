@@ -101,13 +101,15 @@ export class ATMSXParser {
      * @error_handling
      * @function initQueueService
      * @description
-     *   Combines duplicate tracking IDs and processes the resulting events sequentially.
+     *   Initializes the event queue service by sorting incoming events by their issued timestamp
+     *   and processing them in a separate thread to avoid blocking the main execution flow.
      *   
      * @param {types.EventType[]} events - The array of events to be queued and processed.
      * @return {Promise<void>} - A promise that resolves when the queue service is initialized.
      */
     private async initQueueService(events: types.EventType[]): Promise<void> {
-        this.event_queue = this.combineEvents([...this.event_queue, ...events]).sort((a, b) => {
+        this.event_queue.push(...events);
+        this.event_queue.sort((a, b) => {
             const aIssued = new Date(a?.properties?.issued).getTime();
             const bIssued = new Date(b?.properties?.issued).getTime();
             if (isNaN(aIssued) && isNaN(bIssued)) return 0;
@@ -115,60 +117,10 @@ export class ATMSXParser {
             if (isNaN(bIssued)) return -1;
             return aIssued - bIssued;
         })
-        this.scheduleQueueProcessing();
-    }
-
-    private combineEvents(events: types.EventType[]): types.EventType[] {
-        const combined = new Map<string, types.EventType>();
-        events.forEach((event, index) => {
-            const tracking = event?.properties?.details?.tracking;
-            const state = event?.properties?.is_cancelled
-                ? `cancelled`
-                : event?.properties?.is_expired ? `expired` : `active`;
-            const key = tracking ? `${tracking}\u0000${state}` : `untracked:${index}`;
-            const previous = combined.get(key);
-            if (!previous) {
-                combined.set(key, event);
-                return;
-            }
-
-            const previousTime = Date.parse(previous.properties.sent ?? previous.properties.issued);
-            const eventTime = Date.parse(event.properties.sent ?? event.properties.issued);
-            const latest = !Number.isFinite(previousTime) || eventTime >= previousTime ? event : previous;
-            const history = [...(previous.properties.details?.history ?? []), ...(event.properties.details?.history ?? [])];
-            const uniqueHistory = history.filter((entry, entryIndex) =>
-                history.findIndex(candidate => JSON.stringify(candidate) === JSON.stringify(entry)) === entryIndex
-            );
-            const locations = [...new Set(
-                [previous.properties.locations, event.properties.locations]
-                    .flatMap(value => value?.split(';') ?? [])
-                    .map(value => value.trim())
-                    .filter(Boolean)
-            )].join('; ');
-            const ugc = [...new Set([
-                ...(previous.properties.geocode?.UGC ?? []),
-                ...(event.properties.geocode?.UGC ?? [])
-            ])];
-
-            combined.set(key, {
-                ...latest,
-                properties: {
-                    ...latest.properties,
-                    is_issued: previous.properties.is_issued || event.properties.is_issued,
-                    is_updated: previous.properties.is_updated || event.properties.is_updated,
-                    details: { ...latest.properties.details, history: uniqueHistory },
-                    locations,
-                    geocode: { ...latest.properties.geocode, UGC: ugc }
-                }
-            });
-        });
-        return [...combined.values()];
-    }
-
-    private scheduleQueueProcessing(): void {
-        if (this.cache_processing || !this.event_queue.length) return;
-        this.cache_processing = true;
-        setImmediate(() => { void this.initThreadService(); });
+        if (!this.cache_processing) {
+            this.cache_processing = true;
+            setImmediate(() => { void this.initThreadService(); });
+        }
     }
 
     /**
@@ -177,21 +129,26 @@ export class ATMSXParser {
      * @error_handling
      * @function initThreadService
      * @description
-     *   Processes events sequentially, then updates spotter data.
+     *   Processes events from the event queue in chunks to avoid blocking the main thread.
+     *   Each chunk is processed concurrently, and after all events are processed,
+     *   it triggers the spotter updating process.
      * 
      * @return {Promise<void>} - A promise that resolves when all events have been processed.
      */
     private async initThreadService(): Promise<void> {
         try {
             const configurations = loader.modules.utilities.cfg();
+            const size = 1;
+            this.cache_processing = true;
             while (this.event_queue.length) {
-                const event = this.event_queue.shift();
-                if (!event) continue;
-                this.processing_event = event;
-                try {
-                    await this.initEventProcessing(event, configurations);
-                } finally {
-                    this.processing_event = null;
+                const chunk = this.event_queue.splice(0, size);
+                for (const event of chunk) {
+                    this.processing_event = event;
+                    try {
+                        await this.initEventProcessing(event, configurations);
+                    } finally {
+                        this.processing_event = null;
+                    }
                 }
                 await new Promise(r => setImmediate(r));
             }
@@ -202,7 +159,10 @@ export class ATMSXParser {
         } finally {
             this.processing_event = null;
             this.cache_processing = false;
-            this.scheduleQueueProcessing();
+            if (this.event_queue.length) {
+                this.cache_processing = true;
+                setImmediate(() => { void this.initThreadService(); });
+            }
         }
     }
 
@@ -351,11 +311,13 @@ export class ATMSXParser {
     private async initEventProcessing(event: types.EventType, configurations: types.Configurations): Promise<void> {
         const features = loader.cache.external.events.features;
         const getLocationSettings = configurations?.filters?.location_settings
+        const featureMap: Map<string, typeof features[0]> = new Map();
         const spotters = [...loader.cache.external.tracking.features];
+        features.forEach(f => f?.properties?.details?.tracking && featureMap.set(f?.properties?.details?.tracking, f));
 
         const register = loader.modules.structure.register(event);
         const { properties } = register;
-        const { tracking } = properties?.details;
+        const { tracking, history } = properties?.details;
         const isEntry = loader?.cache?.external?.hashes?.find(log => log?.tracking === tracking);
         const isHashed = isEntry?.hashes?.includes(properties?.hash) ?? false;
         
@@ -368,7 +330,7 @@ export class ATMSXParser {
             return;
         }
 
-        const getFeature = features.find(f => f?.properties?.details?.tracking === tracking);
+        const getFeature = featureMap.get(tracking);
         const type = getFeature ? `Updated` : `Created`
         const signature = this.getEventSignature(register);
         const duplicate = tracking != null && this.event_signatures.get(tracking) === signature;
@@ -420,6 +382,7 @@ export class ATMSXParser {
                 };
             } else {
                 features.push(register);
+                featureMap.set(tracking, register);
             }
         }
         if (tracking) this.event_signatures.set(tracking, signature);
@@ -587,12 +550,7 @@ export class ATMSXParser {
                 if (!tracking || !Number.isFinite(expiresAt)) return;
 
                 const previousExpiration = this.expired_events.get(tracking);
-                const latestExpiration = Math.max(previousExpiration ?? Number.NEGATIVE_INFINITY, expiresAt);
-                if (latestExpiration > Date.now()) {
-                    this.expired_events.set(tracking, latestExpiration);
-                } else {
-                    this.expired_events.delete(tracking);
-                }
+                this.expired_events.set(tracking, Math.max(previousExpiration ?? Number.NEGATIVE_INFINITY, expiresAt));
                 if (this.hasNewerTrackedEvent(tracking, expiresAt)) return;
 
                 const features = loader.cache.external.events.features;
@@ -603,10 +561,6 @@ export class ATMSXParser {
                         ? featureExpiresAt <= expiresAt
                         : feature.properties.hash === event.properties.hash;
                 });
-                for (let index = features.length - 1; index >= 0; index--) {
-                    if (expiredFeatures.includes(features[index])) features.splice(index, 1);
-                }
-
                 if (expiredFeatures.length) {
                     event.properties.action_type = `Expired`;
                     loader.modules.utilities.log({ 
@@ -614,9 +568,12 @@ export class ATMSXParser {
                         message: this.getEventText(event),
                         settings: { type: '__events__' }
                     });
+                    for (let index = features.length - 1; index >= 0; index--) {
+                        if (expiredFeatures.includes(features[index])) features.splice(index, 1);
+                    }
+                    loader.cache.external.hashes = loader.cache.external.hashes.filter(log => log.tracking !== tracking);
+                    this.event_signatures.delete(tracking);
                 }
-                loader.cache.external.hashes = loader.cache.external.hashes.filter(log => log.tracking !== tracking);
-                this.event_signatures.delete(tracking);
             });
             
             this.mgr.on(`onEvents`, async (events: types.EventType[]) => {
