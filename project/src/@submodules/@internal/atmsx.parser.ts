@@ -46,6 +46,9 @@ export class ATMSXParser {
     event_queue: types.EventType[] = [];
     cache_processing: boolean = false;
     emitter_processing: boolean = false;
+    processing_event: types.EventType | null = null;
+    expired_events: Map<string, number> = new Map();
+    event_signatures: Map<string, string> = new Map();
     constructor() {
         loader.modules.utilities.log({ 
             title: `${this.ansi_colors.GREEN}${this.name_space}${this.ansi_colors.RESET}`, 
@@ -98,14 +101,13 @@ export class ATMSXParser {
      * @error_handling
      * @function initQueueService
      * @description
-     *   Initializes the event queue service by sorting incoming events by their issued timestamp
-     *   and processing them in a separate thread to avoid blocking the main execution flow.
+     *   Combines duplicate tracking IDs and processes the resulting events sequentially.
      *   
      * @param {types.EventType[]} events - The array of events to be queued and processed.
      * @return {Promise<void>} - A promise that resolves when the queue service is initialized.
      */
     private async initQueueService(events: types.EventType[]): Promise<void> {
-        const sortByTimestamp = [...events].sort((a, b) => {
+        this.event_queue = this.combineEvents([...this.event_queue, ...events]).sort((a, b) => {
             const aIssued = new Date(a?.properties?.issued).getTime();
             const bIssued = new Date(b?.properties?.issued).getTime();
             if (isNaN(aIssued) && isNaN(bIssued)) return 0;
@@ -113,12 +115,60 @@ export class ATMSXParser {
             if (isNaN(bIssued)) return -1;
             return aIssued - bIssued;
         })
-        this.event_queue.push(...sortByTimestamp);
-        if (!this.cache_processing) {
-            setImmediate(() => this.initThreadService().catch(error => {
-                loader.modules.utilities.exception(error, this.name_space + `.initQueueService`);
-            }));
-        }
+        this.scheduleQueueProcessing();
+    }
+
+    private combineEvents(events: types.EventType[]): types.EventType[] {
+        const combined = new Map<string, types.EventType>();
+        events.forEach((event, index) => {
+            const tracking = event?.properties?.details?.tracking;
+            const state = event?.properties?.is_cancelled
+                ? `cancelled`
+                : event?.properties?.is_expired ? `expired` : `active`;
+            const key = tracking ? `${tracking}\u0000${state}` : `untracked:${index}`;
+            const previous = combined.get(key);
+            if (!previous) {
+                combined.set(key, event);
+                return;
+            }
+
+            const previousTime = Date.parse(previous.properties.sent ?? previous.properties.issued);
+            const eventTime = Date.parse(event.properties.sent ?? event.properties.issued);
+            const latest = !Number.isFinite(previousTime) || eventTime >= previousTime ? event : previous;
+            const history = [...(previous.properties.details?.history ?? []), ...(event.properties.details?.history ?? [])];
+            const uniqueHistory = history.filter((entry, entryIndex) =>
+                history.findIndex(candidate => JSON.stringify(candidate) === JSON.stringify(entry)) === entryIndex
+            );
+            const locations = [...new Set(
+                [previous.properties.locations, event.properties.locations]
+                    .flatMap(value => value?.split(';') ?? [])
+                    .map(value => value.trim())
+                    .filter(Boolean)
+            )].join('; ');
+            const ugc = [...new Set([
+                ...(previous.properties.geocode?.UGC ?? []),
+                ...(event.properties.geocode?.UGC ?? [])
+            ])];
+
+            combined.set(key, {
+                ...latest,
+                properties: {
+                    ...latest.properties,
+                    is_issued: previous.properties.is_issued || event.properties.is_issued,
+                    is_updated: previous.properties.is_updated || event.properties.is_updated,
+                    details: { ...latest.properties.details, history: uniqueHistory },
+                    locations,
+                    geocode: { ...latest.properties.geocode, UGC: ugc }
+                }
+            });
+        });
+        return [...combined.values()];
+    }
+
+    private scheduleQueueProcessing(): void {
+        if (this.cache_processing || !this.event_queue.length) return;
+        this.cache_processing = true;
+        setImmediate(() => { void this.initThreadService(); });
     }
 
     /**
@@ -127,30 +177,80 @@ export class ATMSXParser {
      * @error_handling
      * @function initThreadService
      * @description
-     *   Processes events from the event queue in chunks to avoid blocking the main thread.
-     *   Each chunk is processed concurrently, and after all events are processed,
-     *   it triggers the spotter updating process.
+     *   Processes events sequentially, then updates spotter data.
      * 
      * @return {Promise<void>} - A promise that resolves when all events have been processed.
      */
     private async initThreadService(): Promise<void> {
         try {
             const configurations = loader.modules.utilities.cfg();
-            const size = 1;
-            this.cache_processing = true;
             while (this.event_queue.length) {
-                const chunk = this.event_queue.splice(0, size);
-                await Promise.all(
-                    chunk.map(event => this.initEventProcessing(event, configurations))
-                );
+                const event = this.event_queue.shift();
+                if (!event) continue;
+                this.processing_event = event;
+                try {
+                    await this.initEventProcessing(event, configurations);
+                } finally {
+                    this.processing_event = null;
+                }
                 await new Promise(r => setImmediate(r));
             }
-            this.cache_processing = false;
             await this.initSpotterUpdating(configurations);
             await loader.modules.networking.fetchCacheData(true)
         } catch (error) {
             loader.modules.utilities.exception(error, this.name_space + `.initThreadService`);
+        } finally {
+            this.processing_event = null;
+            this.cache_processing = false;
+            this.scheduleQueueProcessing();
         }
+    }
+
+    private isExpiredEvent(properties: types.LocalEventProperties): boolean {
+        const now = Date.now();
+        for (const [tracking, expiredAt] of this.expired_events) {
+            if (expiredAt <= now) this.expired_events.delete(tracking);
+        }
+
+        if (properties.is_expired) return true;
+        const expiresAt = Date.parse(properties.expires);
+        if (Number.isFinite(expiresAt) && expiresAt <= now) return true;
+
+        const tracking = properties.details?.tracking;
+        const expiredAt = tracking ? this.expired_events.get(tracking) : undefined;
+        return expiredAt !== undefined && (!Number.isFinite(expiresAt) || expiresAt <= expiredAt);
+    }
+
+    private getEventSignature(event: types.EventType): string {
+        const properties = event.properties;
+        return JSON.stringify({
+            event: properties.event,
+            action_type: properties.action_type,
+            issued: properties.issued,
+            expires: properties.expires,
+            description: properties.description,
+            locations: properties.locations,
+            tags: properties.tags,
+            parameters: properties.parameters,
+            ugc: properties.geocode?.UGC,
+            geometry: event.geometry
+        });
+    }
+
+    private hasNewerTrackedEvent(tracking: string, expiresAt: number): boolean {
+        const candidates = [
+            ...loader.cache.external.events.features,
+            ...this.event_queue,
+            ...this.cache_events,
+            ...(this.processing_event ? [this.processing_event] : [])
+        ];
+        return candidates.some(candidate => {
+            if (candidate?.properties?.details?.tracking !== tracking) return false;
+            const candidateExpiresAt = Date.parse(candidate.properties.expires);
+            return Number.isFinite(candidateExpiresAt)
+                && candidateExpiresAt > expiresAt
+                && candidateExpiresAt > Date.now();
+        });
     }
 
     /**
@@ -251,27 +351,28 @@ export class ATMSXParser {
     private async initEventProcessing(event: types.EventType, configurations: types.Configurations): Promise<void> {
         const features = loader.cache.external.events.features;
         const getLocationSettings = configurations?.filters?.location_settings
-        const featureMap: Map<string, typeof features[0]> = new Map();
         const spotters = [...loader.cache.external.tracking.features];
-        features.forEach(f => f?.properties?.details?.tracking && featureMap.set(f?.properties?.details?.tracking, f));
 
         const register = loader.modules.structure.register(event);
         const { properties } = register;
-        const { tracking, history } = properties?.details;
+        const { tracking } = properties?.details;
         const isEntry = loader?.cache?.external?.hashes?.find(log => log?.tracking === tracking);
         const isHashed = isEntry?.hashes?.includes(properties?.hash) ?? false;
         
-        if (isHashed || properties?.is_cancelled) return;
+        if (isHashed || properties?.is_cancelled || this.isExpiredEvent(properties)) return;
 
         this.setHashes(properties, isEntry);
         const getDetails = await this.getPolygonMetadata(event, configurations, spotters);
+        if (this.isExpiredEvent(properties)) return;
         if (getLocationSettings?.enabled && !getDetails?.isWithinProximity || !getDetails) {
             return;
         }
 
-        const getFeature = featureMap.get(tracking);
+        const getFeature = features.find(f => f?.properties?.details?.tracking === tracking);
         const type = getFeature ? `Updated` : `Created`
-        if (!properties?.is_cancelled) {
+        const signature = this.getEventSignature(register);
+        const duplicate = tracking != null && this.event_signatures.get(tracking) === signature;
+        if (!duplicate) {
             loader.modules.utilities.log({ 
                 title: `${this.ansi_colors.MAGENTA}${type}${this.ansi_colors.RESET}`,
                 message: this.getEventText(register),
@@ -319,11 +420,13 @@ export class ATMSXParser {
                 };
             } else {
                 features.push(register);
-                featureMap.set(tracking, register);
             }
         }
-        loader.cache.internal.metrics.total_events += 1;
-        this.setWebhookInstance(register, configurations);
+        if (tracking) this.event_signatures.set(tracking, signature);
+        if (!duplicate) {
+            loader.cache.internal.metrics.total_events += 1;
+            this.setWebhookInstance(register, configurations);
+        }
     }
 
     /**
@@ -479,19 +582,41 @@ export class ATMSXParser {
             }
             
             this.mgr.on(`onExpired`, async (event: types.EventType) => {
-                const getEvent = loader.cache.external.events.features.find(f => f?.properties?.details?.tracking === event?.properties?.details?.tracking);
-                if (getEvent) {
-                    event.properties.action_type = `Expired`
+                const tracking = event?.properties?.details?.tracking;
+                const expiresAt = Date.parse(event?.properties?.expires ?? '');
+                if (!tracking || !Number.isFinite(expiresAt)) return;
+
+                const previousExpiration = this.expired_events.get(tracking);
+                const latestExpiration = Math.max(previousExpiration ?? Number.NEGATIVE_INFINITY, expiresAt);
+                if (latestExpiration > Date.now()) {
+                    this.expired_events.set(tracking, latestExpiration);
+                } else {
+                    this.expired_events.delete(tracking);
+                }
+                if (this.hasNewerTrackedEvent(tracking, expiresAt)) return;
+
+                const features = loader.cache.external.events.features;
+                const expiredFeatures = features.filter(feature => {
+                    if (feature?.properties?.details?.tracking !== tracking) return false;
+                    const featureExpiresAt = Date.parse(feature.properties.expires);
+                    return Number.isFinite(featureExpiresAt)
+                        ? featureExpiresAt <= expiresAt
+                        : feature.properties.hash === event.properties.hash;
+                });
+                for (let index = features.length - 1; index >= 0; index--) {
+                    if (expiredFeatures.includes(features[index])) features.splice(index, 1);
+                }
+
+                if (expiredFeatures.length) {
+                    event.properties.action_type = `Expired`;
                     loader.modules.utilities.log({ 
                         title: `${this.ansi_colors.MAGENTA}Cancelled${this.ansi_colors.RESET}`,
                         message: this.getEventText(event),
                         settings: { type: '__events__' }
                     });
-                    const index = loader.cache.external.events.features.indexOf(getEvent);
-                    if (index !== -1) loader.cache.external.events.features.splice(index, 1);
-                    loader.cache.external.hashes = loader.cache.external.hashes.filter(log => log.tracking !== event?.properties?.details?.tracking);
                 }
-                return
+                loader.cache.external.hashes = loader.cache.external.hashes.filter(log => log.tracking !== tracking);
+                this.event_signatures.delete(tracking);
             });
             
             this.mgr.on(`onEvents`, async (events: types.EventType[]) => {

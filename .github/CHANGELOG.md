@@ -1,5 +1,13 @@
 # Changelogs
 
+## December 5th, 2026 - 8.0.0.9
+
+**Fix**
+- fix(spotternetwork): Fixed an issue where the SpotterNetwork feed was not being updated properly due to a caching issue. The feed will now update every 29 seconds as intended.
+- fix(parser): Fixed an issue where the parser was not correctly handling certain edge cases in the NWS API feed, which could lead to duplicate or missing events. The parser has been updated to handle these cases more robustly.
+
+------------------------------------------------------------------------------------------------------------------------
+
 ## November 9th, 2026 - 8.0.0.8
 
 **Features**

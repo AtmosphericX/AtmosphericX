@@ -2,7 +2,7 @@
 layout: home
 hero:
   name: "AtmosphericX"
-  tagline: "8.0.0.8"
+  tagline: "8.0.0.9"
   image:
     src: /logo.png
     alt: AtmosphericX Logo

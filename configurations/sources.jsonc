@@ -33,7 +33,7 @@
 
     */
 {
-    "sources:hash": "e024d8224e033b8079c7b9dd850e498ceae7c2edc871416cd908ca98aa2e5ecb", // DO NOT MODIFY THIS VALUE. THIS IS USED FOR CONFIGURATION INTEGRITY CHECKS.
+    "sources:hash": "f500df2d68c1acb8c7507cc500eb8fd203bf48cef09c1e2dc212184914d89c50", // DO NOT MODIFY THIS VALUE. THIS IS USED FOR CONFIGURATION INTEGRITY CHECKS.
     "sources": {
         "atmosx_parser_settings": { // AtmosphericX event parser settings
             "noaa_weather_wire_service": false, // If you want to use NOAA Weather Wire Service, set this to true.
@@ -92,8 +92,8 @@
                 "endpoint": "https://www.spotternetwork.org/positions",
                 "options": { // Ignore this, used for custom HTTP requests
                     "method": "POST",
-                    "headers": {"content-type": "application/json"},
-                    "body": "AtmosphericX Agent"
+                    "headers": {"Content-Type": "application/json"},
+                    "body": {}
                 },
                 "contradictions": [] // Ignore
             }

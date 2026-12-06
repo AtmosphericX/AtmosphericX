@@ -33,7 +33,7 @@
 
     */
 {
-    "events:hash": "e9876c2e41add95981d352a5f14ccce563734c1454b41d5b846fa9a3a4e9a9be", // DO NOT MODIFY THIS VALUE. THIS IS USED FOR CONFIGURATION INTEGRITY CHECKS.
+    "events:hash": "bfdbfc19bae7b8817c1daac7457f4893dbb39c68efafe0bae3bf0a15c43f8bab", // DO NOT MODIFY THIS VALUE. THIS IS USED FOR CONFIGURATION INTEGRITY CHECKS.
     "filters": {
         "listening_events": [ // Events you wish to listen to (ex. Tornado Warnings, Severe Thunderstorm Warnings, etc.)
             "Tornado Emergency", "PDS Tornado Warning",

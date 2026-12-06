@@ -33,7 +33,7 @@
 
     */
 {
-    "placefiles:hash": "11791a3fec7e6eebb8145fab38827242381ce66e590867c6db25a4dd9628bd4c", // DO NOT MODIFY THIS VALUE. THIS IS USED FOR CONFIGURATION INTEGRITY CHECKS.
+    "placefiles:hash": "4f6f463b96e1d7877c2f6bd937c4dd326b4dcd05fa2b81a6fcebb6764eceede7", // DO NOT MODIFY THIS VALUE. THIS IS USED FOR CONFIGURATION INTEGRITY CHECKS.
     "placefile_settings": { // This will handle placefile settings for various placefile endpoints
         "cache_duration": 60, // Duration in secodns to cache placefiles before regenerating them
         "events": {
